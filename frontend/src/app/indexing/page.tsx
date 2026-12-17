@@ -29,15 +29,18 @@ export default function IndexingPage() {
     }
   }
 
-  const pct = status && status.total ? (100 * status.indexed) / status.total : 0;
+  const embedding = status?.phase === "embedding";
+  const done = embedding ? status.embedded : status?.indexed ?? 0;
+  const pct = status && status.total ? (100 * done) / status.total : 0;
   const rate = status && status.elapsed_s ? Math.round(status.indexed / status.elapsed_s) : 0;
 
   return (
     <div className="max-w-2xl space-y-6">
       <h1 className="text-2xl font-semibold">Indexing</h1>
       <p className="text-sm text-gray-600">
-        Reads <code>data/products.parquet</code>, recreates the <code>products</code> index with its
-        mapping, and bulk-loads every product in batches of 1,000.
+        Reads <code>data/products.parquet</code>, embeds every product for semantic search (~2 min
+        the first time, then cached in <code>data/embeddings/</code>), recreates
+        the <code>products</code> index with its mapping, and bulk-loads every product in batches of 1,000.
       </p>
 
       <div className="space-y-4 rounded-lg border bg-white p-6">
@@ -58,7 +61,9 @@ export default function IndexingPage() {
                 style={{ width: `${pct}%` }} />
             </div>
             <dl className="grid grid-cols-2 gap-2 text-sm">
-              <dt className="text-gray-500">State</dt><dd className="font-semibold">{status.state}</dd>
+              <dt className="text-gray-500">State</dt><dd className="font-semibold">{status.state}{status.phase && status.state === "running" && ` · ${status.phase}`}</dd>
+              <dt className="text-gray-500">Embedded</dt>
+              <dd>{status.embedded.toLocaleString()} / {status.total.toLocaleString()}</dd>
               <dt className="text-gray-500">Indexed</dt>
               <dd>{status.indexed.toLocaleString()} / {status.total.toLocaleString()} ({pct.toFixed(1)}%)</dd>
               <dt className="text-gray-500">Failed</dt><dd>{status.failed}</dd>

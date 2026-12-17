@@ -3,10 +3,15 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
-import { getJSON, type SearchResponse } from "@/lib/api";
+import { getJSON, type Capabilities, type SearchMode, type SearchResponse } from "@/lib/api";
 
 const PAGE_SIZE = 24;
 const FACET_NAMES = ["brand", "color"] as const;
+const MODES: { value: SearchMode; label: string; help: string }[] = [
+  { value: "lexical", label: "Lexical", help: "BM25: matches the words of the query" },
+  { value: "semantic", label: "Semantic", help: "kNN on embeddings: matches the meaning" },
+  { value: "hybrid", label: "Hybrid", help: "Both lists fused with Reciprocal Rank Fusion" },
+];
 
 export default function Browse() {
   const params = useSearchParams();
@@ -16,10 +21,20 @@ export default function Browse() {
   const q = params.get("q") ?? "";
   const page = Number(params.get("page") ?? "1");
   const selected = Object.fromEntries(FACET_NAMES.map((f) => [f, params.getAll(f)]));
+  const mode = (params.get("mode") ?? "lexical") as SearchMode;
+  const rerank = params.get("rerank") === "true";
 
   const [data, setData] = useState<SearchResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showQuery, setShowQuery] = useState(false);
+  const [caps, setCaps] = useState<Capabilities | null>(null);
+
+  useEffect(() => {
+    getJSON<Capabilities>("/search/capabilities").then(setCaps).catch(() => setCaps(null));
+  }, []);
+  // The re-ranker is trained per retriever: semantic-only has none.
+  const rerankRetriever = mode === "hybrid" ? "hybrid" : mode === "lexical" ? "lexical" : null;
+  const canRerank = !!rerankRetriever && !!caps?.rerank[rerankRetriever];
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -64,15 +79,48 @@ export default function Browse() {
         <button className="rounded-lg bg-black px-5 py-2 text-white">Search</button>
       </form>
 
+      <div className="flex flex-wrap items-center gap-4 text-sm">
+        <div className="inline-flex overflow-hidden rounded-lg border bg-white">
+          {MODES.map((m) => {
+            const disabled = m.value !== "lexical" && caps !== null && !caps.semantic;
+            return (
+              <button key={m.value} title={disabled ? "Re-run indexing to add embeddings" : m.help}
+                disabled={disabled}
+                onClick={() => navigate((p) => {
+                  if (m.value === "lexical") p.delete("mode"); else p.set("mode", m.value);
+                  if (m.value === "semantic") p.delete("rerank");
+                  p.delete("page");
+                })}
+                className={`px-3 py-1.5 disabled:opacity-40 ${mode === m.value ? "bg-black text-white" : "hover:bg-gray-100"}`}>
+                {m.label}
+              </button>
+            );
+          })}
+        </div>
+        <label className={`flex items-center gap-2 ${canRerank ? "cursor-pointer" : "opacity-40"}`}
+          title={canRerank ? "Re-order the top candidates with the click / purchase history"
+            : `Train it: uv run python -m search_backend.rerank.train --retriever ${rerankRetriever ?? "lexical"}`}>
+          <input type="checkbox" checked={rerank && canRerank} disabled={!canRerank}
+            onChange={(e) => navigate((p) => {
+              if (e.target.checked) p.set("rerank", "true"); else p.delete("rerank");
+              p.delete("page");
+            })} />
+          Re-rank with interaction history
+        </label>
+      </div>
+
       {error && <p className="rounded bg-red-50 p-3 text-red-700">{error}</p>}
 
       {data && (
         <div className="flex items-center justify-between text-sm text-gray-600">
           <span>
-            {data.total.toLocaleString()} results{q && <> for <b>“{q}”</b></>} · {data.took_ms} ms
+            {data.matched !== undefined
+              ? <>top {data.total.toLocaleString()} of {data.matched.toLocaleString()} {data.mode === "semantic" ? "neighbours" : "matches"}</>
+              : <>{data.total.toLocaleString()} results</>}
+            {q && <> for <b>“{q}”</b></>} · {data.mode}{data.rerank && " + re-rank"} · {data.took_ms} ms
           </span>
           <button onClick={() => setShowQuery((s) => !s)} className="underline">
-            {showQuery ? "Hide" : "Show"} Elasticsearch query
+            {showQuery ? "Hide" : "Show"} query
           </button>
         </div>
       )}
@@ -116,7 +164,7 @@ export default function Browse() {
                 </div>
                 <p className="mt-2 text-xs font-semibold uppercase text-gray-500">{p.brand ?? "—"}</p>
                 <p className="line-clamp-2 text-sm group-hover:underline">{p.title}</p>
-                <p className="mt-1 text-xs text-gray-400">score {p.score?.toFixed(2) ?? "—"}</p>
+                <p className="mt-1 text-xs text-gray-400">score {p.score?.toFixed(data?.mode === "lexical" && !data.rerank ? 2 : 4) ?? "—"}</p>
               </Link>
             ))}
           </div>

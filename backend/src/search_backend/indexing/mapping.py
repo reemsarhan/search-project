@@ -5,6 +5,8 @@ A mapping is the index's schema: for each field it decides
   - which analyzer turns the text into the tokens stored in the inverted index?
 """
 
+from ..search.semantic import DIMS
+
 INDEX_NAME = "products"
 
 SETTINGS = {
@@ -55,5 +57,19 @@ MAPPINGS = {
 
         # Only displayed, never searched: `index: false` keeps it out of the inverted index.
         "image_url": {"type": "keyword", "index": False},
+
+        # Phase 3: the product's embedding (see search/semantic.py). Not an inverted
+        # index: Elasticsearch builds an HNSW graph, a layered "small world" graph
+        # where each vector links to its near neighbours, so a kNN search walks a
+        # few hundred nodes instead of comparing against all 181k vectors.
+        #   cosine     the vectors are unit length, so it's the angle between them
+        #   int8_hnsw  each float stored as one byte: 4x less memory, ~same ranking
+        "embedding": {
+            "type": "dense_vector",
+            "dims": DIMS,
+            "index": True,
+            "similarity": "cosine",
+            "index_options": {"type": "int8_hnsw"},
+        },
     },
 }

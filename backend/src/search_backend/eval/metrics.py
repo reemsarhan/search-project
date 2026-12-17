@@ -31,6 +31,15 @@ def ndcg_at_k(ranked: list[str], labels: dict[str, str], k: int = 10) -> float:
     return dcg(got) / best if best > 0 else 0.0
 
 
+def ndcg_judged_at_k(ranked: list[str], labels: dict[str, str], k: int = 10) -> float:
+    """NDCG on the "condensed" list: unlabeled products are removed BEFORE taking the
+    top k (Sakai 2007). It only asks "are the judged products in the right order?",
+    so it can't be raised by pushing labeled products up past unlabeled ones.
+    Needed in Phase 2: the click history is richer for labeled products than for
+    unlabeled ones, which plain NDCG would reward."""
+    return ndcg_at_k([pid for pid in ranked if pid in labels], labels, k)
+
+
 def reciprocal_rank(ranked: list[str], labels: dict[str, str], k: int = 10) -> float:
     """1 / rank of the first Exact product (within k). First result exact -> 1.0,
     third -> 0.33, none -> 0. "How far does the user scroll to the first good hit?" """

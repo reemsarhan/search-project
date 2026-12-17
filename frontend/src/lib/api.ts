@@ -22,10 +22,25 @@ export type SearchResponse = {
   results: Product[];
   facets: Record<string, Facet[]>;
   es_query: unknown;
+  // Set by semantic / hybrid / re-rank modes, which page through a window of
+  // the top candidates: `total` is the window, `matched` what stage 1 found.
+  matched?: number;
+  mode?: SearchMode;
+  rerank?: boolean;
+};
+
+export type SearchMode = "lexical" | "semantic" | "hybrid";
+
+export type Capabilities = {
+  semantic: boolean;
+  rerank: Record<"lexical" | "hybrid", boolean>;
+  rerank_window: number;
 };
 
 export type IndexStatus = {
   state: "idle" | "running" | "done" | "failed";
+  phase: "embedding" | "indexing" | null;
+  embedded: number;
   total: number;
   indexed: number;
   failed: number;
@@ -39,10 +54,12 @@ export type Label = "E" | "S" | "C" | "I" | null;
 export type RunSummary = {
   id: string;
   variant: string;
+  split?: "all" | "train" | "test";
   k: number;
   queries: number;
   queries_with_exact: number;
   "ndcg@10": number;
+  "ndcg_judged@10"?: number;
   "mrr@10": number;
   "precision@10": number;
   "recall@10": number;
@@ -56,6 +73,7 @@ export type QueryRow = {
   query: string;
   has_exact: boolean;
   ndcg: number;
+  ndcg_judged?: number;
   rr: number;
   precision: number;
   recall: number;

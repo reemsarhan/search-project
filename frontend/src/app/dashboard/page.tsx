@@ -7,10 +7,21 @@ import { getJSON, type QueryRow, type RunSummary } from "@/lib/api";
 
 type RunsResponse = { runs: RunSummary[]; job: { state: string; error: string | null } };
 type RunDetail = { total: number; rows: QueryRow[] };
-type SortKey = "ndcg" | "rr" | "precision" | "recall" | "judged" | "query";
+type SortKey = "ndcg" | "ndcg_judged" | "rr" | "precision" | "recall" | "judged" | "query";
+
+const VARIANTS: { value: string; label: string }[] = [
+  { value: "lexical", label: "Lexical (BM25)" },
+  { value: "semantic", label: "Semantic (kNN)" },
+  { value: "hybrid", label: "Hybrid (RRF)" },
+  { value: "lexical+rerank", label: "Lexical + re-rank" },
+  { value: "hybrid+rerank", label: "Hybrid + re-rank" },
+  { value: "lexical+rerank-noquery", label: "Lexical + re-rank, no query history" },
+  { value: "hybrid+rerank-noquery", label: "Hybrid + re-rank, no query history" },
+];
 
 const METRICS: { key: keyof RunSummary; label: string; help: string }[] = [
   { key: "ndcg@10", label: "NDCG@10", help: "Ordering quality of the top 10 with graded labels (E=1, S=.1, C=.01). 1 = ideal order." },
+  { key: "ndcg_judged@10", label: "Judged NDCG@10", help: "NDCG with unlabeled products removed first: only the order of judged products counts. Fair to the re-ranker." },
   { key: "mrr@10", label: "MRR@10", help: "1 / rank of the first Exact product. 0.5 ≈ first exact hit at position 2." },
   { key: "precision@10", label: "Precision@10", help: "Share of the top 10 that is Exact." },
   { key: "recall@10", label: "Recall@10", help: "Share of a query's Exact products that made the top 10." },
@@ -21,6 +32,7 @@ const METRICS: { key: keyof RunSummary; label: string; help: string }[] = [
 const COLUMNS: { key: SortKey; label: string }[] = [
   { key: "query", label: "Query" },
   { key: "ndcg", label: "NDCG" },
+  { key: "ndcg_judged", label: "J-NDCG" },
   { key: "rr", label: "RR" },
   { key: "precision", label: "P@10" },
   { key: "recall", label: "R@10" },
@@ -40,6 +52,7 @@ export default function Dashboard() {
   const [onlyExact, setOnlyExact] = useState(true);
   const [page, setPage] = useState(1);
   const [sample, setSample] = useState("2000");
+  const [variant, setVariant] = useState("lexical");
   const [error, setError] = useState<string | null>(null);
 
   const loadRuns = useCallback(() => {
@@ -84,7 +97,7 @@ export default function Dashboard() {
     setError(null);
     const limit = sample === "all" ? "" : `&limit=${sample}`;
     try {
-      setJob(await getJSON(`/eval/run?variant=lexical${limit}`, { method: "POST" }));
+      setJob(await getJSON(`/eval/run?variant=${encodeURIComponent(variant)}${limit}`, { method: "POST" }));
     } catch (e) {
       setError(String(e));
     }
@@ -106,10 +119,13 @@ export default function Dashboard() {
               </option>
             ))}
           </select>
+          <select value={variant} onChange={(e) => setVariant(e.target.value)} className="rounded border bg-white px-2 py-1">
+            {VARIANTS.map((v) => <option key={v.value} value={v.value}>{v.label}</option>)}
+          </select>
           <select value={sample} onChange={(e) => setSample(e.target.value)} className="rounded border bg-white px-2 py-1">
             <option value="2000">2,000 queries (~20s)</option>
             <option value="5000">5,000 queries</option>
-            <option value="all">All queries (~4 min)</option>
+            <option value="all">All queries (re-rank: the 20% test split)</option>
           </select>
           <button onClick={runEval} disabled={job?.state === "running"}
             className="rounded bg-black px-3 py-1 text-white disabled:opacity-40">
@@ -122,16 +138,18 @@ export default function Dashboard() {
       {!runs.length && !error && <p className="text-gray-500">No runs yet: start one above.</p>}
 
       {current && (
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-7">
           {METRICS.map((m) => (
             <div key={m.key} className="rounded-lg border bg-white p-4" title={m.help}>
               <p className="text-xs font-semibold uppercase text-gray-500">{m.label}</p>
-              <p className="text-2xl font-semibold tabular-nums">{(current[m.key] as number).toFixed(3)}</p>
+              <p className="text-2xl font-semibold tabular-nums">{fmt(current[m.key])}</p>
               <p className="mt-1 text-xs leading-snug text-gray-500">{m.help}</p>
             </div>
           ))}
         </div>
       )}
+
+      {runs.length > 1 && <CompareRuns runs={runs} current={runId} onPick={(id) => { setRunId(id); setPage(1); }} />}
 
       {detail && (
         <div className="space-y-3 rounded-lg border bg-white p-4">
@@ -166,8 +184,8 @@ export default function Dashboard() {
                   <td className="max-w-xs py-2 pr-3">
                     <Link href={`/?q=${encodeURIComponent(r.query)}`} className="hover:underline">{r.query}</Link>
                   </td>
-                  {(["ndcg", "rr", "precision", "recall", "judged"] as const).map((k) => (
-                    <td key={k} className="py-2 pr-3 tabular-nums">{r[k].toFixed(2)}</td>
+                  {(["ndcg", "ndcg_judged", "rr", "precision", "recall", "judged"] as const).map((k) => (
+                    <td key={k} className="py-2 pr-3 tabular-nums">{r[k]?.toFixed(2) ?? "—"}</td>
                   ))}
                   <td className="py-2">
                     <div className="flex gap-1">
@@ -193,6 +211,44 @@ export default function Dashboard() {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function fmt(v: unknown, digits = 3) {
+  return typeof v === "number" ? v.toFixed(digits) : "—";
+}
+
+// Every run side by side. Compare runs on the SAME split: re-rank runs are scored
+// on the 20% test queries only, so compare them with lexical/hybrid runs on "test".
+function CompareRuns({ runs, current, onPick }: {
+  runs: RunSummary[]; current: string | null; onPick: (id: string) => void;
+}) {
+  const cols = METRICS.filter((m) => m.key !== "zero_results");
+  return (
+    <div className="overflow-x-auto rounded-lg border bg-white p-4">
+      <h2 className="mb-2 text-sm font-semibold uppercase text-gray-500">All runs</h2>
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="border-b text-left text-gray-500">
+            <th className="py-2 pr-3">Run</th><th className="pr-3">Variant</th><th className="pr-3">Split</th>
+            <th className="pr-3">Queries</th>
+            {cols.map((m) => <th key={m.key} className="pr-3" title={m.help}>{m.label}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {runs.map((r) => (
+            <tr key={r.id} onClick={() => onPick(r.id)}
+              className={`cursor-pointer border-b last:border-0 hover:bg-gray-50 ${r.id === current ? "bg-gray-100 font-semibold" : ""}`}>
+              <td className="py-1.5 pr-3 text-gray-500">{r.id.slice(0, 15)}</td>
+              <td className="pr-3">{r.variant}</td>
+              <td className="pr-3">{r.split ?? "all"}</td>
+              <td className="pr-3 tabular-nums">{r.queries.toLocaleString()}</td>
+              {cols.map((m) => <td key={m.key} className="pr-3 tabular-nums">{fmt(r[m.key])}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

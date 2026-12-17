@@ -1,10 +1,11 @@
 """Index the products catalog into Elasticsearch.
 
 Flow:
-  1. delete + recreate the index with our settings/mapping (a clean rebuild)
-  2. stream rows from products.parquet, turn each into a document
-  3. send documents in bulk batches (one HTTP call per ~1000 docs, not per doc)
-  4. refresh, so everything indexed becomes searchable
+  1. embed every product (Phase 3), or load the vectors cached by an earlier run
+  2. delete + recreate the index with our settings/mapping (a clean rebuild)
+  3. stream rows from products.parquet, turn each into a document
+  4. send documents in bulk batches (one HTTP call per ~1000 docs, not per doc)
+  5. refresh, so everything indexed becomes searchable
 Progress is kept in `progress` so the API / indexing page can show it.
 """
 
@@ -13,9 +14,11 @@ import time
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from elasticsearch import Elasticsearch, helpers
 
+from ..search import semantic
 from .mapping import INDEX_NAME, MAPPINGS, SETTINGS
 
 DATA_DIR = Path(__file__).resolve().parents[4] / "data"
@@ -25,6 +28,8 @@ CHUNK_SIZE = 1000
 @dataclass
 class Progress:
     state: str = "idle"          # idle | running | done | failed
+    phase: str | None = None     # embedding | indexing
+    embedded: int = 0
     total: int = 0
     indexed: int = 0
     failed: int = 0
@@ -51,10 +56,10 @@ def _clean(value) -> str | None:
     return value or None
 
 
-def _actions(df: pd.DataFrame):
+def _actions(df: pd.DataFrame, vectors: np.ndarray | None = None):
     """One bulk action per product. `_id` = product_id, so re-indexing overwrites
     instead of creating duplicates."""
-    for row in df.itertuples(index=False):
+    for i, row in enumerate(df.itertuples(index=False)):
         doc = {
             "product_id": row.product_id,
             "title": _clean(row.product_title),
@@ -64,6 +69,9 @@ def _actions(df: pd.DataFrame):
             "color": _clean(row.product_color),
             "image_url": _clean(row.image_url),
         }
+        if vectors is not None:
+            # 5 decimals: same ranking, ~40% less JSON to send
+            doc[semantic.EMBED_FIELD] = np.round(vectors[i], 5).tolist()
         yield {"_index": INDEX_NAME, "_id": row.product_id,
                "_source": {k: v for k, v in doc.items() if v is not None}}
 
@@ -73,7 +81,7 @@ def recreate_index(es: Elasticsearch) -> None:
     es.indices.create(index=INDEX_NAME, settings=SETTINGS, mappings=MAPPINGS)
 
 
-def run_indexing(es: Elasticsearch) -> None:
+def run_indexing(es: Elasticsearch, with_vectors: bool = True) -> None:
     with progress._lock:
         if progress.state == "running":
             raise RuntimeError("indexing already running")
@@ -82,11 +90,18 @@ def run_indexing(es: Elasticsearch) -> None:
     try:
         df = pd.read_parquet(DATA_DIR / "products.parquet")
         progress.total = len(df)
+        vectors = None
+        if with_vectors:
+            progress.phase = "embedding"
+            vectors = semantic.load_or_compute_product_vectors(
+                df, DATA_DIR, progress=lambda n: setattr(progress, "embedded", n))
+            progress.embedded = len(df)
+        progress.phase = "indexing"
         recreate_index(es)
         # While bulk loading, don't refresh every second (default): it wastes work.
         es.indices.put_settings(index=INDEX_NAME, settings={"refresh_interval": "-1"})
         for ok, _ in helpers.streaming_bulk(
-            es, _actions(df), chunk_size=CHUNK_SIZE, raise_on_error=False, max_retries=3
+            es, _actions(df, vectors), chunk_size=CHUNK_SIZE, raise_on_error=False, max_retries=3
         ):
             if ok:
                 progress.indexed += 1
@@ -109,7 +124,7 @@ if __name__ == "__main__":
     t.start()
     while t.is_alive():
         s = progress.snapshot()
-        print(f"\r{s['state']} {s['indexed']}/{s['total']} failed={s['failed']} {s['elapsed_s']}s", end="", flush=True)
+        print(f"\r{s['state']} {s['phase']} embedded={s['embedded']} {s['indexed']}/{s['total']} failed={s['failed']} {s['elapsed_s']}s", end="", flush=True)
         time.sleep(1)
     print("\n", progress.snapshot())
     sys.exit(0 if progress.state == "done" else 1)

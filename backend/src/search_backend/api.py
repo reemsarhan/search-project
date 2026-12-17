@@ -7,7 +7,8 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from .indexing import indexer
-from .search import lexical
+from .rerank import model as reranker
+from .search import engine, lexical, semantic
 
 es = Elasticsearch("http://localhost:9200", request_timeout=60)
 MAX_RESULT_WINDOW = 10_000
@@ -18,12 +19,29 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"],
 
 @app.get("/search")
 def search(q: str = "", page: int = Query(1, ge=1), size: int = Query(24, ge=1, le=100),
-           brand: list[str] = Query(default=[]), color: list[str] = Query(default=[])):
+           brand: list[str] = Query(default=[]), color: list[str] = Query(default=[]),
+           mode: str = Query("lexical", pattern="^(lexical|semantic|hybrid)$"),
+           rerank: bool = False):
     # Elasticsearch refuses from+size beyond index.max_result_window (10,000 by default):
     # deep pagination is expensive, every shard must collect from+size hits.
     if page * size > MAX_RESULT_WINDOW:
         raise HTTPException(400, f"cannot page past result {MAX_RESULT_WINDOW}")
-    return lexical.search(es, q, {"brand": brand, "color": color}, page, size)
+    if mode != "lexical" and q.strip() and not semantic.is_ready(es, indexer.INDEX_NAME):
+        raise HTTPException(409, "the index has no embeddings yet: re-run indexing")
+    try:
+        return engine.search(es, q, {"brand": brand, "color": color}, page, size, mode, rerank)
+    except FileNotFoundError as e:   # re-ranker not trained yet
+        raise HTTPException(409, str(e))
+
+
+@app.get("/search/capabilities")
+def capabilities():
+    """Which modes can run right now: the frontend greys out the others."""
+    return {
+        "semantic": semantic.is_ready(es, indexer.INDEX_NAME),
+        "rerank": {r: reranker.is_trained(r) for r in ("lexical", "hybrid")},
+        "rerank_window": reranker.WINDOW,
+    }
 
 
 @app.get("/products/{product_id}")
@@ -87,25 +105,33 @@ def eval_run(run_id: str, sort: str = "ndcg", order: str = "asc", q: str = "",
         rows = [r for r in rows if q.lower() in r["query"].lower()]
     if only_with_exact:
         rows = [r for r in rows if r["has_exact"]]
-    if sort not in {"ndcg", "rr", "precision", "recall", "judged", "query"}:
+    if sort not in {"ndcg", "ndcg_judged", "rr", "precision", "recall", "judged", "query"}:
         raise HTTPException(400, "bad sort field")
-    rows = sorted(rows, key=lambda r: r[sort], reverse=(order == "desc"))
+    # .get: runs saved before a metric existed lack it
+    rows = sorted(rows, key=lambda r: r.get(sort, 0), reverse=(order == "desc"))
     start = (page - 1) * size
     return {"summary": run["summary"], "total": len(rows), "page": page, "size": size,
             "rows": rows[start:start + size]}
 
 
-def _run_eval(variant: str, limit: int | None):
+def _run_eval(variant: str, limit: int | None, split: str | None):
     eval_job.update(state="running", error=None, summary=None)
     try:
-        eval_job.update(state="done", summary=runner.evaluate(es, variant, limit))
+        eval_job.update(state="done", summary=runner.evaluate(es, variant, limit, split))
     except Exception as e:
         eval_job.update(state="failed", error=repr(e))
 
 
 @app.post("/eval/run", status_code=202)
-def start_eval(variant: str = "lexical", limit: int | None = Query(None, ge=100)):
+def start_eval(variant: str = "lexical", limit: int | None = Query(None, ge=100),
+               split: str | None = Query(None, pattern="^(all|train|test)$")):
     if eval_job["state"] == "running":
         raise HTTPException(409, "evaluation already running")
-    threading.Thread(target=_run_eval, args=(variant, limit), daemon=True).start()
+    if variant not in runner.VARIANTS:
+        raise HTTPException(400, f"variant must be one of {runner.VARIANTS}")
+    mode, rerank = runner.parse_variant(variant)
+    if rerank and not reranker.is_trained(mode):
+        raise HTTPException(409, f"train the re-ranker first: "
+                                 f"uv run python -m search_backend.rerank.train --retriever {mode}")
+    threading.Thread(target=_run_eval, args=(variant, limit, split), daemon=True).start()
     return eval_job

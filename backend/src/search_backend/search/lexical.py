@@ -47,12 +47,16 @@ def build_query(q: str, filters: dict[str, list[str]]) -> dict:
         if q.strip()
         else {"match_all": {}}  # empty search box = browse the whole catalog
     )
-    filter_clauses = [
+    return {"bool": {"must": must, "filter": build_filters(filters)}}
+
+
+def build_filters(filters: dict[str, list[str]]) -> list[dict]:
+    """Facet filters, shared by every search mode (lexical, kNN, hybrid)."""
+    return [
         {"terms": {FACETS[name]: [v.lower() for v in values]}}
         for name, values in filters.items()
         if values
     ]
-    return {"bool": {"must": must, "filter": filter_clauses}}
 
 
 def build_aggs(size: int = 20) -> dict:
