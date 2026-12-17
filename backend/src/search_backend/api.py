@@ -5,6 +5,7 @@ import threading
 from elasticsearch import Elasticsearch
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 
 from .indexing import indexer
 from .rerank import model as reranker
@@ -15,6 +16,12 @@ MAX_RESULT_WINDOW = 10_000
 app = FastAPI(title="Search Project API")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3000"],
                    allow_methods=["*"], allow_headers=["*"])
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    """No page here: send people to the interactive API docs (Swagger UI)."""
+    return RedirectResponse("/docs")
 
 
 @app.get("/search")
