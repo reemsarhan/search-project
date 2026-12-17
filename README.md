@@ -6,8 +6,11 @@ Elasticsearch for search, a FastAPI backend, a Next.js frontend.
 | Phase | What | Status |
 |---|---|---|
 | 1. Foundation | Indexing, browse + product pages, lexical (BM25) search, evaluation dashboard | ✅ |
-| 2. Re-ranker | Re-rank search results with the interaction history | — |
-| 3. Semantic | Embeddings + hybrid (lexical + vector) search | — |
+| 2. Re-ranker | Re-rank search results with the interaction history | ✅ |
+| 3. Semantic | Embeddings + hybrid (lexical + vector) search | ✅ |
+
+Phase 3 is described before Phase 2 below: the re-ranker sits on top of either
+retriever, lexical or hybrid.
 
 ## How it works
 
@@ -21,11 +24,15 @@ flowchart LR
     es[("Elasticsearch · Docker<br/>localhost:9200<br/>stores the index, runs searches")]
     kb["Kibana · Docker<br/>localhost:5601<br/>look inside Elasticsearch"]
     runs[("backend/runs/*.json<br/>evaluation results")]
+    emb[("data/embeddings/*.npz<br/>product vectors (cache)")]
+    models[("backend/models/*.joblib<br/>trained re-rankers")]
 
     fe -- "HTTP: /search, /index, /eval" --> be
-    be -- "search, bulk index" --> es
+    be -- "search, kNN, bulk index" --> es
     be -- "reads" --> data
     be -- "writes" --> runs
+    be -- "reads / writes" --> emb
+    be -- "loads" --> models
     kb --> es
 ```
 
@@ -120,6 +127,102 @@ flowchart LR
 Labels: **E** exact, **S** substitute, **C** complement, **I** irrelevant. NDCG gives
 E = 1, S = 0.1, C = 0.01, and counts a good product more the higher it is ranked.
 
+### 4. Semantic search (Phase 3): matching meaning, not words
+
+BM25 only finds products that share words with the query: "couch" never finds a
+title that only says "sofa". An embedding model turns a text into a vector (384
+numbers) so that texts with similar meaning land close together.
+
+```mermaid
+flowchart LR
+    P["product: title + brand + color"] --> M1["bge-small-en-v1.5<br/>(once, at indexing)"] --> V1["384-number vector<br/>dense_vector field, HNSW graph"]
+    Q["query: 'couch for small apartment'"] --> M2["same model<br/>(each search, ~10 ms)"] --> V2["query vector"]
+    V2 --> K["kNN: the 100 closest<br/>product vectors (cosine)"]
+    V1 --> K
+```
+
+- **Model**: `BAAI/bge-small-en-v1.5`, small enough to embed all 181,628 products in
+  ~2 minutes on an Apple-silicon GPU. Queries get an instruction prefix, products don't.
+- **Cache**: the vectors are saved to `data/embeddings/bge-small-en-v1.5.npz`, so
+  reindexing doesn't recompute them. Delete the file after changing what a product's
+  text contains (`semantic.product_text`).
+- **Index**: a `dense_vector` field with an **HNSW** graph (each vector linked to its
+  near neighbours, so a search visits a few hundred nodes, not all 181k) and `int8`
+  quantization (one byte per number: 4x less memory, nearly the same ranking).
+- **kNN** returns the `k` nearest neighbours, not "every match": semantic search
+  always returns something, even for nonsense. Facet filters are applied during the
+  graph search, so you still get `k` results that match them.
+
+### 5. Hybrid search: both lists, fused by rank
+
+Lexical is precise on exact words (brands, model numbers, sizes), semantic on
+meaning and synonyms. Hybrid runs both and merges them with **Reciprocal Rank Fusion**:
+
+```
+rrf(product) = Σ over the two lists  1 / (60 + rank in that list)
+```
+
+```mermaid
+flowchart LR
+    Q["query"] --> L["BM25 top 100"]
+    Q --> S["kNN top 100"]
+    L --> F["RRF: products near the top<br/>of BOTH lists win"]
+    S --> F
+    F --> R["top 100 → page"]
+```
+
+RRF uses positions only, so it doesn't need BM25 scores (unbounded) and cosine
+scores (0.6–0.9) on the same scale. Elasticsearch has RRF built in, but on 8.x it
+needs a paid license, so the backend does it in Python (`search/hybrid.py`, 10 lines),
+with both searches in one `_msearch` call.
+
+### 6. Re-ranker (Phase 2): learning from what users did
+
+Two-stage ranking: retrieval finds 100 candidates cheaply, then a model re-orders
+just those with richer signals, here the interaction log (impressions, clicks,
+wishlists, purchases per query–product pair).
+
+```mermaid
+flowchart LR
+    Q["query"] --> S1["stage 1: lexical or hybrid<br/>top 100 candidates"]
+    S1 --> F["features per candidate"]
+    H[("interactions.parquet<br/>1.85M query-product rows")] --> F
+    F --> M["gradient-boosted trees<br/>predict the label's gain"]
+    M --> R["sorted by prediction → page"]
+```
+
+Features (`rerank/features.py`):
+
+| Feature | Meaning |
+|---|---|
+| `stage1_rank`, `stage1_score_rel` | where retrieval put it, and its score relative to the best |
+| `q_*` (query–product) | CTR, wishlist rate, purchase rate, impressions **for this query**; missing if the query was never seen |
+| `p_*` (product) | the same, over **all** queries: popularity, available for new queries too |
+
+Every rate is smoothed toward the catalog average (a prior worth 100 impressions),
+so 1 click in 2 impressions doesn't count as a 50% CTR.
+
+**Training** (`rerank/train.py`): for each training query, take the top 100 and
+learn to predict each judged candidate's gain (E=1, S=0.1, C=0.01, I=0) with
+scikit-learn's `HistGradientBoostingRegressor`. Trees need no feature scaling,
+find thresholds on their own, and handle missing values. For 30% of training
+queries the query history is hidden, so the model also learns to rank queries it
+has never seen, falling back on product popularity.
+
+**Evaluating it fairly** needs three precautions:
+
+1. **Train/test split by query** (`eval/split.py`): `query_id % 5 == 0` is test
+   (20%). Re-rank runs are scored on test queries only; compare them with
+   lexical/hybrid runs on the same split.
+2. **A label-coverage bias**: every labeled pair has interaction history, but only
+   ~58% of unlabeled BM25 candidates do. A model trained with unlabeled candidates as
+   "gain 0" would learn "has history → labeled → push up", which raises NDCG (where
+   unlabeled = 0) without ranking better. So the model trains on judged candidates
+   only, and the dashboard adds **Judged NDCG@10**: NDCG after removing unlabeled
+   products from the list, so only the order of judged products counts.
+3. **The `-noquery` variants** hide the query's own history, as for a brand-new
+   query: they show how much comes from popularity alone.
+
 ## Run it
 
 ```bash
@@ -129,18 +232,33 @@ E = 1, S = 0.1, C = 0.01, and counts a good product more the higher it is ranked
 # 2. Elasticsearch (:9200) and Kibana (:5601)
 docker compose up -d
 
-# 3. backend (:8000, API docs at /docs)
+# 3. backend (:8000, Swagger UI at /docs, / redirects there)
 cd backend
 uv run python -m search_backend.indexing.indexer      # or the Indexing page
+#   embeds every product first (~2 min the first time, cached in data/embeddings/)
 uv run uvicorn search_backend.api:app --reload --port 8000
 
-# 4. frontend (:3000)
+# 4. re-ranker (Phase 2): train once per retriever, ~a few minutes each
+uv run python -m search_backend.rerank.train --retriever lexical
+uv run python -m search_backend.rerank.train --retriever hybrid
+
+# 5. frontend (:3000): pick Lexical / Semantic / Hybrid and tick "Re-rank" above the results
 cd frontend && npm install && npm run dev
 
 # evaluation from the command line (or the Evaluation page)
-cd backend && uv run python -m search_backend.eval.runner --variant lexical [--limit 2000]
+cd backend && uv run python -m search_backend.eval.runner --variant lexical [--limit 2000] [--split test]
+#   variants: lexical  semantic  hybrid  lexical+rerank  hybrid+rerank
+#             lexical+rerank-noquery  hybrid+rerank-noquery
+#   re-rank variants always run on --split test (the queries the model never saw)
 cd backend && uv run pytest
 ```
+
+Search API: `GET /search?q=...&mode=lexical|semantic|hybrid&rerank=true`.
+`GET /search/capabilities` says which modes are ready (embeddings indexed, re-rankers trained).
+
+Docker needs memory: Elasticsearch has a 2 GB heap, and the HNSW graph lives in the
+page cache outside it. If Docker runs in a VM (Docker/Rancher Desktop), give it
+at least 4 GB, and don't quit it during indexing: unflushed documents are lost.
 
 ## Where things are
 
@@ -149,10 +267,17 @@ cd backend && uv run pytest
 | `backend/src/search_backend/indexing/mapping.py` | Index settings + mapping: analyzers, field types, facets |
 | `backend/src/search_backend/indexing/indexer.py` | Bulk indexing flow and progress |
 | `backend/src/search_backend/search/lexical.py` | The Elasticsearch query (BM25, boosts, fuzziness, filters, facets) |
-| `backend/src/search_backend/eval/metrics.py` | NDCG, MRR, precision, recall, judged@k |
+| `backend/src/search_backend/search/semantic.py` | Embedding model, product text, vector cache, the kNN query |
+| `backend/src/search_backend/search/hybrid.py` | Reciprocal Rank Fusion |
+| `backend/src/search_backend/search/engine.py` | One entry point for every mode (+ re-rank), used by the API and the evaluation |
+| `backend/src/search_backend/rerank/features.py` | Interaction history → smoothed features |
+| `backend/src/search_backend/rerank/train.py` | Trains the re-ranker, saves `backend/models/*.joblib` |
+| `backend/src/search_backend/rerank/model.py` | Loads a model and re-orders candidates at search time |
+| `backend/src/search_backend/eval/split.py` | Train/test split of the queries |
+| `backend/src/search_backend/eval/metrics.py` | NDCG, judged NDCG, MRR, precision, recall, judged@k |
 | `backend/src/search_backend/eval/runner.py` | Runs every labeled query, saves `backend/runs/*.json` |
 | `backend/src/search_backend/api.py` | HTTP API |
-| `frontend/src/app/` | Pages: browse (`/`), product, indexing, dashboard |
+| `frontend/src/app/` | Pages: browse (`/`, with mode + re-rank controls), product, indexing, dashboard (variant picker, all-runs table) |
 
 ## Phase 1 results (all 26,925 labeled queries)
 
@@ -165,9 +290,19 @@ numbers are a lower bound. Typo tolerance (`fuzziness: AUTO:4,8`) halved zero-re
 queries (8.8% -> 5.3% on a 5k sample) at equal NDCG; plain `AUTO` cut them to 2.8% but
 lowered NDCG.
 
+## Phase 2 + 3 results (test split: the 20% of queries the re-ranker never saw)
+
+<!-- RESULTS -->
+_Pending: evaluations not run yet._
+
 ## Data notes
 
 - 181,628 products: half have no description, 30% no color; titles carry the search.
 - 26,925 queries, ~9 labeled products each: E 41%, S 36%, I 18%, C 4%.
 - Interactions (1.85M rows) correlate with labels: CTR E 6.5%, S 5.1%, C 4.0%, I 2.9%.
   Keep that in mind when evaluating a click-based re-ranker in Phase 2.
+- Interaction coverage is biased toward labeled pairs: 100% of labeled candidates in
+  the BM25 top 100 have a history row, against 58% of unlabeled ones (1,000-query
+  sample). Hence the judged-only training and the Judged NDCG metric.
+- Lexical retrieval finds 31% of a query's Exact products in the top 10 and 53% in
+  the top 100: the re-ranker can only reorder what stage 1 retrieved.
