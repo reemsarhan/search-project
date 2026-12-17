@@ -39,7 +39,7 @@ export type Capabilities = {
 
 export type IndexStatus = {
   state: "idle" | "running" | "done" | "failed";
-  phase: "embedding" | "indexing" | null;
+  phase: "embedding" | "indexing" | "switching" | null;
   embedded: number;
   total: number;
   indexed: number;

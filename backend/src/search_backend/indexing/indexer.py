@@ -2,10 +2,15 @@
 
 Flow:
   1. embed every product (Phase 3), or load the vectors cached by an earlier run
-  2. delete + recreate the index with our settings/mapping (a clean rebuild)
+  2. create a NEW index (products-<timestamp>) with our settings/mapping
   3. stream rows from products.parquet, turn each into a document
   4. send documents in bulk batches (one HTTP call per ~1000 docs, not per doc)
   5. refresh, so everything indexed becomes searchable
+  6. switch the `products` alias to the new index in one atomic step, delete the old one
+
+Searches always go to the alias `products`, so they keep hitting the previous index
+for the whole rebuild and see the new one only once it is complete: a rebuild never
+leaves the site empty, and a failed rebuild leaves the old index in place.
 Progress is kept in `progress` so the API / indexing page can show it.
 """
 
@@ -23,6 +28,7 @@ from .mapping import INDEX_NAME, MAPPINGS, SETTINGS
 
 DATA_DIR = Path(__file__).resolve().parents[4] / "data"
 CHUNK_SIZE = 1000
+MAX_FAILED_SHARE = 0.001   # more failed docs than this: keep the old index, report an error
 
 
 @dataclass
@@ -56,7 +62,7 @@ def _clean(value) -> str | None:
     return value or None
 
 
-def _actions(df: pd.DataFrame, vectors: np.ndarray | None = None):
+def _actions(df: pd.DataFrame, index: str, vectors: np.ndarray | None = None):
     """One bulk action per product. `_id` = product_id, so re-indexing overwrites
     instead of creating duplicates."""
     for i, row in enumerate(df.itertuples(index=False)):
@@ -72,13 +78,36 @@ def _actions(df: pd.DataFrame, vectors: np.ndarray | None = None):
         if vectors is not None:
             # 5 decimals: same ranking, ~40% less JSON to send
             doc[semantic.EMBED_FIELD] = np.round(vectors[i], 5).tolist()
-        yield {"_index": INDEX_NAME, "_id": row.product_id,
+        yield {"_index": index, "_id": row.product_id,
                "_source": {k: v for k, v in doc.items() if v is not None}}
 
 
-def recreate_index(es: Elasticsearch) -> None:
-    es.indices.delete(index=INDEX_NAME, ignore_unavailable=True)
-    es.indices.create(index=INDEX_NAME, settings=SETTINGS, mappings=MAPPINGS)
+def create_new_index(es: Elasticsearch) -> str:
+    """A fresh, empty index next to the live one. Leftovers of crashed rebuilds
+    (products-* indices the alias doesn't point to) are removed first."""
+    live = set(es.indices.get_alias(name=INDEX_NAME, ignore_unavailable=True) or {})
+    for old in es.indices.get(index=f"{INDEX_NAME}-*", ignore_unavailable=True) or {}:
+        if old not in live:
+            es.indices.delete(index=old, ignore_unavailable=True)
+    name = f"{INDEX_NAME}-{time.strftime('%Y%m%d-%H%M%S')}"
+    es.indices.create(index=name, settings=SETTINGS, mappings=MAPPINGS)
+    return name
+
+
+def swap_alias(es: Elasticsearch, new_index: str) -> None:
+    """Point the alias at the new index and drop the old ones. The alias update is
+    atomic: every search sees either the old index or the new one, never neither."""
+    if es.indices.exists(index=INDEX_NAME) and not es.indices.exists_alias(name=INDEX_NAME):
+        # Upgrading from before aliases: `products` is a real index, and an alias
+        # can't share its name. Only this first switch has a moment with no index.
+        es.indices.delete(index=INDEX_NAME)
+    old = list(es.indices.get_alias(name=INDEX_NAME, ignore_unavailable=True) or {})
+    actions = [{"remove": {"index": o, "alias": INDEX_NAME}} for o in old]
+    actions.append({"add": {"index": new_index, "alias": INDEX_NAME}})
+    es.indices.update_aliases(actions=actions)
+    for o in old:
+        if o != new_index:
+            es.indices.delete(index=o, ignore_unavailable=True)
 
 
 def run_indexing(es: Elasticsearch, with_vectors: bool = True) -> None:
@@ -97,18 +126,27 @@ def run_indexing(es: Elasticsearch, with_vectors: bool = True) -> None:
                 df, DATA_DIR, progress=lambda n: setattr(progress, "embedded", n))
             progress.embedded = len(df)
         progress.phase = "indexing"
-        recreate_index(es)
+        new_index = create_new_index(es)
         # While bulk loading, don't refresh every second (default): it wastes work.
-        es.indices.put_settings(index=INDEX_NAME, settings={"refresh_interval": "-1"})
-        for ok, _ in helpers.streaming_bulk(
-            es, _actions(df, vectors), chunk_size=CHUNK_SIZE, raise_on_error=False, max_retries=3
+        es.indices.put_settings(index=new_index, settings={"refresh_interval": "-1"})
+        first_error = None
+        for ok, info in helpers.streaming_bulk(
+            es, _actions(df, new_index, vectors), chunk_size=CHUNK_SIZE,
+            raise_on_error=False, raise_on_exception=False, max_retries=3
         ):
             if ok:
                 progress.indexed += 1
             else:
                 progress.failed += 1
-        es.indices.put_settings(index=INDEX_NAME, settings={"refresh_interval": "1s"})
-        es.indices.refresh(index=INDEX_NAME)
+                first_error = first_error or info
+        es.indices.put_settings(index=new_index, settings={"refresh_interval": "1s"})
+        es.indices.refresh(index=new_index)
+        if progress.failed > MAX_FAILED_SHARE * progress.total:
+            es.indices.delete(index=new_index, ignore_unavailable=True)
+            raise RuntimeError(f"{progress.failed} documents failed, kept the previous index. "
+                               f"First error: {str(first_error)[:300]}")
+        progress.phase = "switching"
+        swap_alias(es, new_index)
         progress.state = "done"
     except Exception as e:  # surfaced on the status endpoint
         progress.state, progress.error = "failed", repr(e)

@@ -43,12 +43,17 @@ in one place and only exposes safe actions.
 
 ```mermaid
 flowchart LR
-    A["products.parquet"] --> B["indexer.py<br/>read rows, clean empty values"]
-    B --> C["delete + create index<br/>with mapping.py:<br/>field types + english analyzer"]
+    A["products.parquet<br/>+ cached embeddings"] --> B["indexer.py<br/>read rows, clean empty values"]
+    B --> C["create a new index<br/>with mapping.py:<br/>field types + english analyzer"]
     C --> D["bulk send<br/>1,000 products per request<br/>refresh paused"]
     D --> E["Elasticsearch analyzes text<br/>and builds the inverted index"]
     E --> F["refresh once:<br/>all 181,628 products searchable"]
+    F --> G["switch the alias 'products'<br/>to the new index, delete the old"]
 ```
+
+Each rebuild writes a new index (`products-<timestamp>`) and searches go through
+the **alias** `products`, so the site keeps serving the previous index until the
+new one is complete, and a failed rebuild leaves the old one in place.
 
 The analyzer turns text into terms, and the same analyzer runs on the query, so
 "Running Shoes" and "running shoe" meet on the same terms:
