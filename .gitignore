@@ -1,0 +1,7 @@
+data/
+.venv/
+__pycache__/
+node_modules/
+.next/
+.ipynb_checkpoints/
+backend/runs/

@@ -1,0 +1,27 @@
+[project]
+name = "search-backend"
+version = "0.1.0"
+description = "Add your description here"
+authors = [
+    { name = "reemsarhan", email = "115352161+reemsarhan@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "elasticsearch>=8,<9",
+    "fastapi>=0.168.2",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.scripts]
+search-backend = "search_backend:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
