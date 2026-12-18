@@ -97,12 +97,19 @@ def search(es: Elasticsearch, q: str, filters: dict[str, list[str]] | None = Non
     matched = res[0]["hits"]["total"]["value"]   # lexical: all matches; semantic: k
 
     # Stage 2: re-rank the window with the interaction history.
+    # Only for queries seen before: without the query's own history the model falls
+    # back on product popularity, which measured WORSE than no re-ranking at all
+    # (variant *+rerank-noquery on the dashboard). So an unseen query keeps the
+    # stage-1 order.
     if rerank:
         retriever = "hybrid" if mode == "hybrid" else "lexical"
-        ranked = reranker.rerank(retriever, ranked, query=q)
         qid = reranker.history().query_id(q)
+        if qid is not None:
+            ranked = reranker.rerank(retriever, ranked, query_id=qid)
         shown["rerank"] = {"model": reranker.model_path(retriever).name, "window": WINDOW,
-                           "query_history": qid is not None}
+                           "applied": qid is not None,
+                           "reason": "query has interaction history" if qid is not None
+                           else "skipped: no interaction history for this query"}
 
     # Fetch the displayed page only.
     start = (page - 1) * size

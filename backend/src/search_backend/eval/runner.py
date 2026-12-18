@@ -26,7 +26,7 @@ from .split import in_split
 
 RUNS_DIR = Path(__file__).resolve().parents[3] / "runs"
 K = 10
-BATCH = 200
+BATCH = 200          # queries per _msearch call; 50 when a call carries kNN searches
 
 
 VARIANTS = ["lexical", "semantic", "hybrid", "lexical+rerank", "hybrid+rerank",
@@ -81,8 +81,9 @@ def evaluate(es: Elasticsearch, variant: str, limit: int | None = None,
     judgments = load_judgments(limit, split=split)
     items = list(judgments.items())
     rows, t0 = [], time.time()
-    for i in range(0, len(items), BATCH):
-        batch = items[i:i + BATCH]
+    step = BATCH if mode == "lexical" else 50
+    for i in range(0, len(items), step):
+        batch = items[i:i + step]
         ranked_lists = search_top_k(es, variant, [j["query"] for _, j in batch],
                                     [int(qid) for qid, _ in batch])
         for (qid, j), ranked in zip(batch, ranked_lists):
@@ -133,7 +134,8 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=None, help="sample N queries (default: all)")
     ap.add_argument("--split", default=None, choices=["all", "train", "test"])
     args = ap.parse_args()
-    s = evaluate(Elasticsearch("http://localhost:9200", request_timeout=120),
+    s = evaluate(Elasticsearch("http://localhost:9200", request_timeout=600,
+                               retry_on_timeout=True, max_retries=2),
                  args.variant, args.limit, args.split)
     for key, val in s.items():
         print(f"{key:>20}: {val:.4f}" if isinstance(val, float) else f"{key:>20}: {val}")

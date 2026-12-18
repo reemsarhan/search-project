@@ -41,7 +41,9 @@ from .features import FEATURES, history
 from .model import MODELS_DIR, WINDOW, model_path
 
 MASK_SHARE = 0.3
-BATCH = 200
+# Queries per _msearch call. Hybrid sends 2 searches per query and kNN with k=100 is
+# the heaviest search we run: smaller calls keep each one well under the timeout.
+BATCH = {"lexical": 200, "hybrid": 50}
 
 
 def build_dataset(es, retriever: str, train_on: str, limit: int | None, seed: int = 0):
@@ -52,8 +54,9 @@ def build_dataset(es, retriever: str, train_on: str, limit: int | None, seed: in
     if limit:
         items = [items[i] for i in rng.choice(len(items), size=min(limit, len(items)), replace=False)]
     X, y = [], []
-    for i in range(0, len(items), BATCH):
-        batch = items[i:i + BATCH]
+    step = BATCH[retriever]
+    for i in range(0, len(items), step):
+        batch = items[i:i + step]
         stage1 = engine.retrieve_batch(es, [j["query"] for _, j in batch], retriever, WINDOW)
         for (qid, j), cands in zip(batch, stage1):
             if not cands:
@@ -65,7 +68,7 @@ def build_dataset(es, retriever: str, train_on: str, limit: int | None, seed: in
             keep = [k for k, lab in enumerate(labels) if lab is not None or train_on == "all"]
             X.append(feats[keep])
             y.append([m.GAIN.get(labels[k], 0.0) for k in keep])
-        print(f"\r{min(i + BATCH, len(items))}/{len(items)} train queries", end="", flush=True)
+        print(f"\r{min(i + step, len(items))}/{len(items)} train queries", end="", flush=True)
     print()
     return np.vstack(X), np.concatenate(y)
 
@@ -93,4 +96,5 @@ if __name__ == "__main__":
     ap.add_argument("--train-on", default="judged", choices=["judged", "all"])
     ap.add_argument("--limit", type=int, default=None, help="sample N train queries")
     a = ap.parse_args()
-    train(Elasticsearch("http://localhost:9200", request_timeout=120), a.retriever, a.train_on, a.limit)
+    es = Elasticsearch("http://localhost:9200", request_timeout=600, retry_on_timeout=True, max_retries=2)
+    train(es, a.retriever, a.train_on, a.limit)

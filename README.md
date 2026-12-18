@@ -226,7 +226,9 @@ has never seen, falling back on product popularity.
    only, and the dashboard adds **Judged NDCG@10**: NDCG after removing unlabeled
    products from the list, so only the order of judged products counts.
 3. **The `-noquery` variants** hide the query's own history, as for a brand-new
-   query: they show how much comes from popularity alone.
+   query: they show how much comes from popularity alone. It turned out to be
+   negative (see results), so **the site re-ranks only queries with interaction
+   history**; a new query keeps the stage-1 order.
 
 ## Run it
 
@@ -297,8 +299,36 @@ lowered NDCG.
 
 ## Phase 2 + 3 results (test split: the 20% of queries the re-ranker never saw)
 
-<!-- RESULTS -->
-_Pending: evaluations not run yet._
+All on the same 5,385 test queries (`query_id % 5 == 0`), top 10:
+
+| Variant | NDCG@10 | Judged NDCG@10 | MRR@10 | P@10 | R@10 | Zero results |
+|---|---|---|---|---|---|---|
+| Lexical (BM25), Phase 1 | 0.254 | 0.312 | 0.391 | 0.122 | 0.307 | 4.3% |
+| Semantic (kNN) | 0.274 | 0.338 | 0.408 | 0.130 | 0.326 | 0% |
+| **Hybrid (RRF)** | **0.293** | **0.363** | 0.436 | **0.138** | **0.355** | 0% |
+| Lexical + re-rank | 0.263 | 0.332 | **0.439** | 0.130 | 0.316 | 4.3% |
+| Lexical + re-rank, no query history | 0.230 | 0.291 | 0.380 | 0.108 | 0.276 | 4.3% |
+| Hybrid + re-rank | _pending_ | | | | | |
+
+What the numbers say:
+
+- **Semantic alone beats BM25** on every metric (+8% NDCG) and never returns nothing:
+  kNN always has nearest neighbours. (The flip side: it also returns *something*
+  for nonsense queries.)
+- **Hybrid is the best retriever**, +15% NDCG over BM25 and better than either
+  list alone: products both methods agree on are usually right.
+- **The re-ranker helps where users have spoken**: with the query's own history,
+  MRR rises 0.391 → 0.439 (the first exact product moves up) and judged NDCG
+  0.312 → 0.332, so the gain is real ordering, not the label-coverage bias.
+- **Popularity alone hurts**: without the query's own history the re-ranker scores
+  *below* BM25 (0.230). Being popular in general doesn't make a product right for
+  this query. So the site re-ranks only queries that have interaction history and
+  keeps the stage-1 order for new ones ("Show query" says which happened).
+- Precision and recall are capped by stage 1: the re-ranker only reorders the top
+  100, which contain 53% of a query's Exact products.
+
+Re-rank variants run on the test split only; the re-ranker was trained on the other
+21,537 queries, using judged candidates only (see "Evaluating it fairly" above).
 
 ## Data notes
 
